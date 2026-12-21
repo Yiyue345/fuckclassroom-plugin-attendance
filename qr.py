@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import hashlib
 import threading
-from typing import Any, Protocol
 from urllib.parse import urljoin
 
 from fastapi import APIRouter, HTTPException
 
-from fuckclassroom.core.plugins import PluginServiceError
+from fuckclassroom.auth.credentials import CredentialStoreError
+from fuckclassroom.classroom import ClassroomClient, ClassroomClientError
 from .ketangpai import (
     KetangpaiAuthenticationError,
     KetangpaiClient,
@@ -22,18 +23,6 @@ from .scanner import (
 from fuckclassroom.core.config import AppConfig
 
 
-class ClassroomService(Protocol):
-    def answer_qr_rollcall(
-        self, rollcall_id: str, data: str, device_id: str
-    ) -> dict[str, Any]: ...
-
-    def get_qr_device_id(self) -> str: ...
-
-    def list_live_ppt_slides(self, course_id: str, lesson_id: str) -> list[Any]: ...
-
-    def download_live_ppt_image(self, url: str) -> tuple[bytes, str]: ...
-
-
 GUET_CHANGKE_BASE_URL = "https://courses.guet.edu.cn/"
 
 _SIGN_MESSAGES = {
@@ -45,8 +34,49 @@ _SIGN_MESSAGES = {
 }
 
 
+class QrSignInCache:
+    def __init__(self) -> None:
+        self._locks = {platform: threading.Lock() for platform in ("changke", "ketangpai")}
+        self._sessions = {platform: "" for platform in self._locks}
+        self._successes = {platform: {} for platform in self._locks}
+
+    def invalidate(self, platform: str) -> None:
+        with self._locks[platform]:
+            self._sessions[platform] = ""
+            self._successes[platform].clear()
+
+    def sign(self, platform, read_identity, target, submit):
+        with self._locks[platform]:
+            identity = read_identity()
+            cache = self._successes[platform]
+            if identity != self._sessions[platform]:
+                cache.clear()
+                self._sessions[platform] = identity
+            key = (platform, identity, target)
+            if key in cache:
+                return dict(cache[key])
+            result = submit()
+            if identity and target and result["success"] and identity == read_identity():
+                cache[key] = dict(result)
+            return result
+
+
+def _ketangpai_identity(client: KetangpaiClient) -> str:
+    try:
+        credentials = client.store.load()
+    except CredentialStoreError:
+        return ""
+    if credentials is None:
+        return ""
+    return _session_digest(f"{credentials.account}\0{credentials.token}")
+
+
+def _session_digest(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest() if value else ""
+
+
 def submit_changke_qr(
-    classroom_client: ClassroomService,
+    classroom_client: ClassroomClient,
     fields: dict[str, object],
 ) -> dict[str, object]:
     rollcall_id = str(fields.get("rollcallId") or "").strip()
@@ -65,7 +95,7 @@ def submit_changke_qr(
             data,
             classroom_client.get_qr_device_id(),
         )
-    except PluginServiceError as exc:
+    except ClassroomClientError as exc:
         return {
             "attempted": True,
             "success": False,
@@ -142,19 +172,25 @@ def register_qr_assistant_routes(
     app: APIRouter,
     config: AppConfig | None = None,
     *,
-    classroom_client: ClassroomService | None = None,
+    classroom_client: ClassroomClient | None = None,
     ketangpai_client: KetangpaiClient | None = None,
     scanner: WxScanService | None = None,
+    desktop_prefix: str = "",
+    sign_in_cache: QrSignInCache | None = None,
+    rpc=None,
 ) -> None:
     app_config = config or AppConfig()
-    if classroom_client is None:
-        raise PluginServiceError("课堂插件未启用")
+    classroom_client = classroom_client or ClassroomClient(app_config)
     ketangpai_client = ketangpai_client or KetangpaiClient(
         KetangpaiCredentialStore(app_config.data_dir / "account" / "ketangpai.json")
     )
     scanner = scanner or WxScanService(app_config)
-    successful_rollcalls: dict[str, dict[str, object]] = {}
-    successful_rollcalls_lock = threading.Lock()
+    sign_in_cache = sign_in_cache or QrSignInCache()
+    # The classroom service may be an IPC proxy. Read the saved session locally.
+    classroom_session = ClassroomClient(app_config)
+
+    def changke_identity() -> str:
+        return _session_digest(classroom_session._stored_changke_session())
 
     @app.post("/api/courses/{course_id}/lessons/{lesson_id}/live/ppt/{slide_id}/qr")
     def scan_live_ppt_qr(course_id: str, lesson_id: str, slide_id: int) -> dict[str, object]:
@@ -175,7 +211,7 @@ def register_qr_assistant_routes(
             decoded = scanner.scan_image(image_bytes)
         except HTTPException:
             raise
-        except PluginServiceError as exc:
+        except ClassroomClientError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except QRScannerUnavailable as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -191,28 +227,15 @@ def register_qr_assistant_routes(
             if match["platform"] == "changke":
                 fields = match["fields"] if isinstance(match["fields"], dict) else {}
                 rollcall_id = str(fields.get("rollcallId") or "")
-                with successful_rollcalls_lock:
-                    cached_sign = successful_rollcalls.get(rollcall_id)
-                sign = dict(cached_sign) if cached_sign else submit_changke_qr(
-                    classroom_client,
-                    fields,
+                match["sign"] = sign_in_cache.sign(
+                    "changke", changke_identity, rollcall_id,
+                    lambda: submit_changke_qr(classroom_client, fields),
                 )
-                match["sign"] = sign
-                if rollcall_id and sign["success"]:
-                    with successful_rollcalls_lock:
-                        successful_rollcalls[rollcall_id] = dict(sign)
             elif match["platform"] == "ketangpai":
-                raw_key = f"ketangpai:{raw}"
-                with successful_rollcalls_lock:
-                    cached_sign = successful_rollcalls.get(raw_key)
-                sign = dict(cached_sign) if cached_sign else submit_ketangpai_qr(
-                    ketangpai_client,
-                    raw,
+                match["sign"] = sign_in_cache.sign(
+                    "ketangpai", lambda: _ketangpai_identity(ketangpai_client), _session_digest(raw),
+                    lambda: submit_ketangpai_qr(ketangpai_client, raw),
                 )
-                match["sign"] = sign
-                if sign["success"]:
-                    with successful_rollcalls_lock:
-                        successful_rollcalls[raw_key] = dict(sign)
             matches.append(match)
         return {
             "slide_id": slide.id,
@@ -220,3 +243,56 @@ def register_qr_assistant_routes(
             "matches": matches,
             "count": len(matches),
         }
+
+    if desktop_prefix:
+        @app.post(desktop_prefix + "/live/{course_id}/{lesson_id}/ppt/{slide_id}/qr")
+        def scan_desktop_ppt_qr(course_id: str, lesson_id: str, slide_id: int):
+            try:
+                result = scan_live_ppt_qr(course_id, lesson_id, slide_id)
+            except HTTPException as exc:
+                if exc.status_code in {404, 503}:
+                    message = "未找到这页直播 PPT" if exc.status_code == 404 else "二维码识别后端不可用"
+                else:
+                    message = "无法识别这页直播 PPT 的二维码"
+                raise HTTPException(exc.status_code, message) from exc
+            matches = []
+            for match in result["matches"]:
+                public_match = {"platform": match["platform"]}
+                if "sign" in match:
+                    sign = match["sign"]
+                    public_match["sign"] = {
+                        "attempted": sign["attempted"],
+                        "success": sign["success"],
+                        "state": sign["state"],
+                        "retryable": sign["retryable"],
+                        "message": {
+                            "success": "签到成功",
+                            "login_required": "请先登录课堂派",
+                            "expired": _SIGN_MESSAGES["QR_code_expired"],
+                            "closed": _SIGN_MESSAGES["rollcall_closed"],
+                            "device_conflict": _SIGN_MESSAGES["device_used"],
+                            "not_enrolled": _SIGN_MESSAGES["unknown_student"],
+                            "official_required": "请在官方页面继续操作",
+                        }.get(sign["state"], _SIGN_MESSAGES["failed"]),
+                    }
+                matches.append(public_match)
+            # QR payloads and URLs can contain sign-in tokens.
+            return {**result, "matches": matches}
+
+        if rpc is not None:
+            from fuckclassroom.plugins.rpc import PluginRpcError, PluginRpcInvalidParams
+            import re
+
+            def scan_slide(call, params):
+                ids = [params.get(key) for key in ("course_id", "lesson_id")]
+                slide_id = params.get("slide_id")
+                if not all(isinstance(i, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", i) for i in ids):
+                    raise PluginRpcInvalidParams("课次标识无效")
+                if type(slide_id) is not int or slide_id < 1:
+                    raise PluginRpcInvalidParams("课件页码无效")
+                try:
+                    return scan_desktop_ppt_qr(*ids, slide_id)
+                except HTTPException as exc:
+                    raise PluginRpcError(exc.detail) from exc
+
+            rpc.register("attendance.scan_slide", scan_slide)

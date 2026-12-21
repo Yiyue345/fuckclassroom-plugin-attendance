@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import importlib
+import importlib.util
 import json
 from pathlib import Path
 import threading
@@ -204,7 +206,22 @@ class WxScanService:
     def __init__(self, config: AppConfig) -> None:
         self.model_dir = config.data_dir / "models" / "wxscan"
         self._scanner: Any | None = None
+        self._engine: str | None = None
         self._init_lock = threading.Lock()
+
+    def get_status(self) -> dict[str, object]:
+        engine = self._engine
+        if engine is None:
+            if importlib.util.find_spec("fuckclassroom_wxscan") is not None:
+                engine = "wxscan"
+            elif all(importlib.util.find_spec(name) is not None for name in ("cv2", "numpy")):
+                engine = "opencv"
+        return {
+            "available": engine is not None,
+            "engine": engine,
+            "initialized": self._engine is not None,
+            "message": "二维码识别后端可用" if engine else "二维码识别后端未安装",
+        }
 
     def scan_image(self, image_bytes: bytes) -> list[str]:
         scanner = self._get_scanner()
@@ -220,16 +237,13 @@ class WxScanService:
             if self._scanner is not None:
                 return self._scanner
             try:
-                from .native import load_native_extension
-
-                native = load_native_extension()
+                native = importlib.import_module("fuckclassroom_wxscan")
                 detect_path, sr_path = self._ensure_models()
-                self._scanner = native.Scanner(
-                    detect_path.read_bytes(),
-                    sr_path.read_bytes(),
-                )
+                self._scanner = native.Scanner(detect_path.read_bytes(), sr_path.read_bytes())
+                self._engine = "wxscan"
             except Exception:  # noqa: BLE001 - the OpenCV backend is the recovery path.
                 self._scanner = self._create_opencv_scanner()
+                self._engine = "opencv"
             return self._scanner
 
     @staticmethod
@@ -239,8 +253,8 @@ class WxScanService:
             import numpy
         except ImportError as fallback_exc:
             raise QRScannerUnavailable(
-                "二维码识别后端不可用；请修复 Attendance 插件依赖，"
-                "或重新安装包含 wxscan 原生扩展的插件包"
+                "二维码识别后端未安装；请重新安装 requirements.txt，或构建 "
+                "rust_module/wxscan_py 中的 wxscan 扩展"
             ) from fallback_exc
         return _OpenCVScanner(cv2, numpy)
 

@@ -2,7 +2,7 @@ name: Test plugin
 
 on:
   push:
-    branches: ["main", "plugin-management"]
+    branches: ["main", "plugin-management", "tauri-migration"]
   pull_request:
   workflow_dispatch:
 
@@ -37,9 +37,9 @@ jobs:
           assert [item["import"] for item in data["python_requires"]] == [
               "cryptography", "numpy", "cv2"
           ]
-          assert SpecifierSet(data["app_requires"]).contains(Version("0.2.0.dev0"), prereleases=True)
+          assert SpecifierSet(data["app_requires"]).contains(Version("0.3.0"), prereleases=True)
       - name: Check Python syntax
-        run: python -m compileall -q __init__.py plugin.py accounts.py ketangpai.py lifecycle.py qr.py routes.py scanner.py services.py worker.py native scripts tests
+        run: python -m compileall -q __init__.py plugin.py accounts.py ketangpai.py lifecycle.py qr.py routes.py scanner.py services.py worker.py native scripts tests desktop.py
       - name: Check external plugin boundaries
         shell: bash
         run: |
@@ -66,8 +66,8 @@ jobs:
           test -f rust_module/wxscan_py/Cargo.toml
       - name: Smoke-build Registry v1 artifact
         run: |
-          python scripts/build_registry_artifact.py 0.1.0-ci.0
-          sha256sum -c attendance-0.1.0-ci.0.zip.sha256
+          python scripts/build_registry_artifact.py 0.3.0-ci.0
+          sha256sum -c attendance-0.3.0-ci.0.zip.sha256
 
   package-native:
     needs: [build-native, validate]
@@ -94,13 +94,13 @@ jobs:
           PY
       - name: Verify actual Registry ZIP
         run: |
-          python scripts/build_registry_artifact.py 0.1.0-ci.0
-          sha256sum -c attendance-0.1.0-ci.0.zip.sha256
+          python scripts/build_registry_artifact.py 0.3.0-ci.0
+          sha256sum -c attendance-0.3.0-ci.0.zip.sha256
           python - <<'PY'
           import hashlib
           import json
           import zipfile
-          with zipfile.ZipFile("attendance-0.1.0-ci.0.zip") as archive:
+          with zipfile.ZipFile("attendance-0.3.0-ci.0.zip") as archive:
               manifest = json.loads(archive.read("native/_manifest.json"))
               assert len(manifest["platforms"]) == 4
               for entry in manifest["platforms"].values():
