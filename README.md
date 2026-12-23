@@ -12,7 +12,7 @@ FuckClassroom 的独立二维码签到插件，插件 ID 为 `attendance`。
 
 ## 依赖
 
-- FuckClassroom: `>=0.1,<0.3`
+- FuckClassroom: `>=0.3.0.dev0`
 - Plugin API: `1`
 - Required plugin: `classroom`
 - `cryptography>=43.0`
